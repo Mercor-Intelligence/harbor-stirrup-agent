@@ -6,7 +6,10 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NamedTuple
@@ -21,7 +24,7 @@ from acp.schema import (
     UsageUpdate,
 )
 
-from . import runner
+from . import artifacts, runner
 from .trajectory import convert_trajectory
 
 AGENT_NAME = "stirrup"
@@ -106,23 +109,25 @@ class StirrupAgent(acp.Agent):
             raise acp.RequestError.invalid_params("empty prompt")
 
         kwargs = self._kwargs
-        runner.write_inputs(
-            instruction,
-            system_prompt=kwargs.get("agent_system_prompt"),
-            agent_config_id=kwargs.get("agent_config_id"),
-            agent_config_values=kwargs.get("agent_config_values"),
-            orchestrator_extra_args=kwargs.get("orchestrator_extra_args"),
-            agent_name=kwargs.get("agent_name"),
-        )
-        timeout = (kwargs.get("agent_config_values") or {}).get("timeout")
-        native = await runner.run(
-            trajectory_id=session_id,
-            model_name=kwargs.get("model_name"),
-            timeout_sec=int(timeout) if timeout else None,
-        )
-
-        atif = convert_trajectory(native, session_id=session_id)
-        (runner.LOG_DIR / "trajectory.json").write_text(json.dumps(atif, indent=1))
+        with _prompt_workspace() as work_dir:
+            runner.write_inputs(
+                instruction,
+                work_dir=work_dir,
+                system_prompt=kwargs.get("agent_system_prompt"),
+                agent_config_id=kwargs.get("agent_config_id"),
+                agent_config_values=kwargs.get("agent_config_values"),
+                orchestrator_extra_args=kwargs.get("orchestrator_extra_args"),
+                agent_name=kwargs.get("agent_name"),
+            )
+            timeout = (kwargs.get("agent_config_values") or {}).get("timeout")
+            native = await runner.run(
+                work_dir=work_dir,
+                trajectory_id=session_id,
+                model_name=kwargs.get("model_name"),
+                timeout_sec=int(timeout) if timeout else None,
+            )
+            atif = convert_trajectory(native, session_id=session_id)
+            (work_dir / "trajectory.json").write_text(json.dumps(atif, indent=1))
 
         streamed = await self._stream_turns(session_id, native)
 
@@ -381,15 +386,45 @@ def _stop_reason(native: dict) -> str:
     return "end_turn"
 
 
-def prepare_log_dir(path: Path | None = None) -> Path:
-    """The task's collect hooks write here too and may run as another user."""
-    log_dir = Path(path or runner.LOG_DIR)
+@contextmanager
+def _shared_logs(log_dir: Path) -> Iterator[int]:
+    """Pin the directory. Collect hooks need to create their own files here."""
     log_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(log_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        log_dir.chmod(0o777)
-    except OSError:
-        pass  # a dir we do not own is already someone else's to share
-    return log_dir
+        # Harbor can mount an existing 0777 directory owned by the host.
+        # We need permission to export here, not ownership of the mount.
+        if os.fstat(fd).st_uid == os.geteuid():
+            os.fchmod(fd, 0o1777)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def prepare_log_dir(path: Path | None = None) -> Path:
+    log_dir = Path(path or runner.LOG_DIR)
+    with _shared_logs(log_dir):
+        return log_dir
+
+
+@contextmanager
+def _prompt_workspace() -> Iterator[Path]:
+    """Only the agent and its runner use these paths. Shared logs are output only."""
+    with _shared_logs(runner.LOG_DIR) as log_fd, tempfile.TemporaryDirectory(
+        prefix="stirrup-"
+    ) as tmp:
+        work = Path(tmp)
+        try:
+            yield work
+        except BaseException as exc:
+            # Preserve diagnostics without publishing a partial result or hiding the failure.
+            try:
+                artifacts.publish(work, log_fd, failed=True)
+            except (OSError, ValueError) as error:
+                exc.add_note(f"Could not publish the runner log: {error}")
+            raise
+
+        artifacts.publish(work, log_fd)
 
 
 def main() -> None:

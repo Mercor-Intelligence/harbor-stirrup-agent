@@ -77,21 +77,21 @@ def _model_name(env: dict[str, str], requested: str | None, hosted: bool) -> str
 def write_inputs(
     instruction: str,
     *,
+    work_dir: Path,
     system_prompt: str | None = None,
     agent_config_id: str | None = None,
     agent_config_values: dict | None = None,
     orchestrator_extra_args: dict | None = None,
     agent_name: str | None = None,
 ) -> None:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     messages: list[dict] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": instruction})
-    (LOG_DIR / "messages.json").write_text(json.dumps(messages))
+    (work_dir / "messages.json").write_text(json.dumps(messages))
 
     config_id = agent_config_id or DEFAULT_AGENT_CONFIG_ID
-    (LOG_DIR / "agent_config.json").write_text(
+    (work_dir / "agent_config.json").write_text(
         json.dumps(
             {
                 "agent_config_id": config_id,
@@ -100,13 +100,14 @@ def write_inputs(
             }
         )
     )
-    (LOG_DIR / "orchestrator_extra_args.json").write_text(
+    (work_dir / "orchestrator_extra_args.json").write_text(
         json.dumps(dict(orchestrator_extra_args or {}))
     )
 
 
 async def run(
     *,
+    work_dir: Path,
     trajectory_id: str,
     model_name: str | None = None,
     timeout_sec: int | None = None,
@@ -114,9 +115,8 @@ async def run(
     assert_runner_present()
     env, hosted = inference_env()
     model = _model_name(env, model_name, hosted)
-    output = LOG_DIR / "trajectory.native.json"
-    run_log = LOG_DIR / "agent_run.log"
-    output.unlink(missing_ok=True)
+    output = work_dir / "trajectory.native.json"
+    run_log = work_dir / "agent_run.log"
 
     # the baked project pins its own interpreter, so --no-sync keeps that venv
     argv = [
@@ -129,15 +129,15 @@ async def run(
         "--trajectory-id",
         trajectory_id,
         "--initial-messages",
-        str(LOG_DIR / "messages.json"),
+        str(work_dir / "messages.json"),
         "--mcp-gateway-url",
         DEFAULT_GATEWAY_URL,
         "--agent-config",
-        str(LOG_DIR / "agent_config.json"),
+        str(work_dir / "agent_config.json"),
         "--orchestrator-model",
         model,
         "--orchestrator-extra-args",
-        str(LOG_DIR / "orchestrator_extra_args.json"),
+        str(work_dir / "orchestrator_extra_args.json"),
         "--output",
         str(output),
     ]
@@ -159,6 +159,11 @@ async def run(
             proc.kill()
             await proc.wait()
             raise RunnerFailedError(124, _tail(run_log)) from None
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise
 
     if not output.exists():
         raise RunnerFailedError(returncode, _tail(run_log))

@@ -17,11 +17,20 @@ import acp
 
 # mimics the archipelago runner's native output: messages + usage.call_log
 STUB_RUNNER = '''#!/usr/bin/env python3
-import json, sys
+import json, os, stat, sys
+from pathlib import Path
 
 args = sys.argv
 out = args[args.index("--output") + 1]
 model = args[args.index("--orchestrator-model") + 1]
+work = Path(out).parent
+shared = Path(os.environ["STIRRUP_LOG_DIR"])
+assert work != shared and shared not in work.parents, "runner uses public log directory"
+assert stat.S_IMODE(work.stat().st_mode) == 0o700
+for key in ("--initial-messages", "--agent-config", "--orchestrator-extra-args"):
+    assert Path(args[args.index(key) + 1]).parent == work
+assert os.path.samestat(os.fstat(1), (work / "agent_run.log").stat())
+(shared.parent / "workspace").write_text(str(work))
 msgs = json.load(open(args[args.index("--initial-messages") + 1]))
 
 json.dump({
@@ -209,6 +218,7 @@ async def main() -> int:
         print("streamed     ->", captured.messages)
 
     atif = json.loads((root / "logs" / "trajectory.json").read_text())
+    assert not Path((root / "workspace").read_text()).exists(), "workspace leaked"
     steps = atif["steps"]
     print()
     print("ATIF schema  :", atif["schema_version"])
