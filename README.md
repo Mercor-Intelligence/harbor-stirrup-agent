@@ -14,9 +14,10 @@ The orchestrator is not in this repo. It is baked into each published task image
 
 ```
 prompt arrives over ACP
-  -> write /logs/agent/{messages,agent_config,orchestrator_extra_args}.json
+  -> write messages, agent config and orchestrator args into a private per-prompt directory
   -> run: cd /agent_runner && uv run --no-sync python -m runner.main ... --output trajectory.native.json
   -> convert the native trajectory to ATIF-v1.7
+  -> publish completed artifacts to /logs/agent and remove the private directory
   -> stream the finish summary back, then the run's usage and cost
   -> return a stop reason, with token counts on the response
 ```
@@ -33,6 +34,20 @@ resolve a model's rates the runner prices it at a default $10/M in, $30/M out
 rather than giving up, which is indistinguishable here from a measured price.
 
 `trajectory.py` is copied verbatim from the task adapter so both paths produce identical ATIF.
+
+Each prompt runs in a private directory (`0700`). The agent uses the private
+trajectory for its ACP response. It stages owner-only copies (`0600`) in a
+private directory on the log volume before publishing the six files under
+their usual names. It removes the previous `trajectory.json` before switching
+files and publishes the new one last. Each rename is atomic. The agent
+withdraws stale and partial exports on publication errors and keeps only
+the diagnostic log, if available, on runner failure.
+
+Give each trial its own `STIRRUP_LOG_DIR`. The agent sets the sticky bit on
+directories it owns (`1777`) and preserves host-owned mount permissions,
+including `0777`. Collect hooks can still write their own archives. On a
+non-sticky shared mount other users can replace published names. Treat those
+copies as diagnostics and use the ACP stream for the authoritative result.
 
 ## Configuration
 
@@ -107,6 +122,7 @@ manifest, and dataset without creating a job.
 ```bash
 uv run python test_acp.py          # end to end over ACP against a stubbed runner
 uv run python test_credentials.py  # which credential path wins
+uv run python test_log_dir.py      # workspace isolation and artifact publication
 ```
 
-Neither needs a real task image or an API key.
+These tests use synthetic data and require no task image or API key.
